@@ -36,11 +36,19 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
+import androidx.compose.material.icons.automirrored.filled.RotateRight
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DragHandle
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.LinkOff
+import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.outlined.StarOutline
+import androidx.compose.material3.Card
+import androidx.compose.material3.IconButton
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
@@ -52,6 +60,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -59,6 +68,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -81,8 +91,12 @@ import com.example.recipe.data.Ingredient
 import com.example.recipe.data.Method
 import com.example.recipe.data.Portion
 import com.example.recipe.data.RecipeViewModel
+import com.example.recipe.data.allImages
+import java.util.UUID
 import com.example.recipe.helpers.RecipeRequest
+import com.example.recipe.helpers.compressBitmapForUpload
 import com.example.recipe.helpers.getResizedBitmap
+import com.example.recipe.helpers.rotateBitmap
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -96,15 +110,42 @@ fun RecipeModifyScreen(
     onNavigateBack: () -> Unit,
 ) {
     val recipesUIState by recipeViewModel.uiState.collectAsState()
+    val selectedRecipeDetail by recipeViewModel.selectedRecipeDetail.collectAsState()
 
-    val recipe = recipesUIState.recipes.find { it.id.toString() == recipeId }
+    LaunchedEffect(recipeId) {
+        recipeId?.toIntOrNull()?.takeIf { it > 0 }?.let { id ->
+            recipeViewModel.loadRecipeDetail(id)
+        }
+    }
+
+    val recipe = selectedRecipeDetail?.takeIf { it.id.toString() == recipeId }
+        ?: recipesUIState.recipes.find { it.id.toString() == recipeId }
 
     var name by remember { mutableStateOf(recipe?.name ?: "") }
-    val decodedBytes = Base64.decode(recipe?.image?.url ?: "", Base64.DEFAULT)
-    var imageBytes by remember { mutableStateOf(if (recipe?.image?.url != null) decodedBytes else null) }
     var isExpandedTypeSelector by remember { mutableStateOf(false) }
-    var typeSelection by remember { mutableStateOf((if(recipe?.type != "") recipe?.type else "Choose") ?: "Choose") }
+    var typeSelection by remember { mutableStateOf((if (recipe?.type != "") recipe?.type else "Choose") ?: "Choose") }
     var recipeExternalUrl by remember { mutableStateOf(recipe?.url ?: "") }
+
+    // Multi-image gallery handlers (syncs full images from detail endpoint without overwriting user edits)
+    var deletedImageIds by remember { mutableStateOf<Set<Int>>(emptySet()) }
+    var existingImages by remember { mutableStateOf<List<Image>>(recipe?.allImages() ?: emptyList()) }
+    var replacedImages by remember { mutableStateOf<Map<Int, Pair<Bitmap, ByteArray>>>(emptyMap()) }
+    var newImages by remember { mutableStateOf<List<Triple<String, Bitmap, ByteArray>>>(emptyList()) }
+    var selectedCoverExistingId by remember { mutableStateOf<Int?>(recipe?.allImages()?.firstOrNull()?.id) }
+    var selectedCoverNewId by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(selectedRecipeDetail) {
+        val detail = selectedRecipeDetail
+        if (detail != null && detail.id.toString() == recipeId) {
+            val fresh = detail.allImages().filterNot { it.id in deletedImageIds }
+            existingImages = fresh
+            if (selectedCoverExistingId == null && selectedCoverNewId == null) {
+                selectedCoverExistingId = fresh.firstOrNull()?.id
+            } else if (selectedCoverExistingId != null && fresh.none { it.id == selectedCoverExistingId }) {
+                selectedCoverExistingId = fresh.firstOrNull()?.id
+            }
+        }
+    }
 
     // portion handlers
     var isExpandedPortionSelector by remember { mutableStateOf(false) }
@@ -162,23 +203,30 @@ fun RecipeModifyScreen(
             )
             Button(
                 onClick = {
+                    val coverNewIdx = selectedCoverNewId?.let { targetId ->
+                        newImages.indexOfFirst { it.first == targetId }.takeIf { it >= 0 }
+                    }
                     recipeViewModel.saveRecipe(
-                        RecipeRequest(
+                        recipe = RecipeRequest(
                             id = recipe?.id ?: 0,
                             name = name,
                             type = if (typeSelection == "Choose") "" else typeSelection,
                             url = recipeExternalUrl
                         ),
-                        Portion(
+                        portion = Portion(
                             id = recipe?.portion?.id ?: 0,
                             value = placeholderPortionValue.toFloatOrNull() ?: 1f,
                             measurement = if (portionSelection == "Choose") "days" else portionSelection
                         ),
-                        ingredients.value,
-                        methods.value,
-                        imageBytes,
-                        dividers.value,
-                        equipments.value
+                        ingredients = ingredients.value,
+                        methods = methods.value,
+                        dividers = dividers.value,
+                        equipments = equipments.value,
+                        newImagesBytes = newImages.map { it.third },
+                        replacedImages = replacedImages.mapValues { it.value.second },
+                        deletedImageIds = deletedImageIds.toList(),
+                        coverImageId = if (coverNewIdx == null) selectedCoverExistingId else null,
+                        coverNewImageIndex = coverNewIdx
                     )
                     onNavigateBack()
                 }
@@ -193,9 +241,57 @@ fun RecipeModifyScreen(
                 .verticalScroll(rememberScrollState())
                 .padding(10.dp, 0.dp),
         ) {
-            ImageUploader(
-                onImageUpload = { imageBytes = it },
-                image = recipe?.image
+            MultiImageUploader(
+                existingImages = existingImages,
+                replacedImages = replacedImages,
+                newImages = newImages,
+                selectedCoverExistingId = selectedCoverExistingId,
+                selectedCoverNewId = selectedCoverNewId,
+                onAddNewImages = { added ->
+                    newImages = newImages + added
+                    if (selectedCoverExistingId == null && selectedCoverNewId == null && added.isNotEmpty()) {
+                        selectedCoverNewId = added.first().first
+                    }
+                },
+                onReplaceExistingImage = { imageId, bitmap, bytes ->
+                    replacedImages = replacedImages + (imageId to (bitmap to bytes))
+                },
+                onReplaceNewImage = { tempId, bitmap, bytes ->
+                    newImages = newImages.map { item ->
+                        if (item.first == tempId) Triple(tempId, bitmap, bytes) else item
+                    }
+                },
+                onDeleteExistingImage = { imageId ->
+                    deletedImageIds = deletedImageIds + imageId
+                    val remaining = existingImages.filterNot { it.id == imageId }
+                    existingImages = remaining
+                    replacedImages = replacedImages - imageId
+                    if (selectedCoverExistingId == imageId) {
+                        selectedCoverExistingId = remaining.firstOrNull()?.id
+                        if (selectedCoverExistingId == null) {
+                            selectedCoverNewId = newImages.firstOrNull()?.first
+                        }
+                    }
+                },
+                onDeleteNewImage = { tempId ->
+                    val remaining = newImages.filterNot { it.first == tempId }
+                    newImages = remaining
+                    if (selectedCoverNewId == tempId) {
+                        selectedCoverNewId = null
+                        selectedCoverExistingId = existingImages.firstOrNull()?.id
+                        if (selectedCoverExistingId == null) {
+                            selectedCoverNewId = remaining.firstOrNull()?.first
+                        }
+                    }
+                },
+                onSetCoverExisting = { imageId ->
+                    selectedCoverExistingId = imageId
+                    selectedCoverNewId = null
+                },
+                onSetCoverNew = { tempId ->
+                    selectedCoverNewId = tempId
+                    selectedCoverExistingId = null
+                }
             )
             Row {
                 TextField(
@@ -614,9 +710,14 @@ fun RecipeModifyScreen(
                         }
                 )
             }
-            // Exclude ingredients that are part of any divider
-            val dividerIngredientNames = dividers.value.flatMap { it.ingredients.orEmpty() }.map { it.name }.toSet()
-            val mainIngredients = ingredients.value.filter { it.name !in dividerIngredientNames }
+            // Exclude ingredients that are part of any divider (by ID when saved, so duplicate names stay visible)
+            val dividerIngredientIds = dividers.value.flatMap { it.ingredients.orEmpty() }
+                .mapNotNull { it.id.takeIf { id -> id > 0 } }
+                .toSet()
+            val dividerIngredientRefs = dividers.value.flatMap { it.ingredients.orEmpty() }.toSet()
+            val mainIngredients = ingredients.value.filterNot { ing ->
+                (ing.id > 0 && ing.id in dividerIngredientIds) || (ing.id == 0 && dividerIngredientRefs.any { it === ing })
+            }
             ReorderableColumn(
                 list = mainIngredients,
                 onSettle = { fromIndex, toIndex ->
@@ -626,7 +727,7 @@ fun RecipeModifyScreen(
                 }
             ) { index, ingredient, isDragging ->
                 ReorderableItem {
-                    key(ingredient.name + index) {
+                    key(ingredient.id.toString() + ingredient.name + index) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             modifier = Modifier
@@ -635,18 +736,20 @@ fun RecipeModifyScreen(
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
                             Row(
-                                modifier = Modifier.clickable {
-                                    showIngredientModal = true
-                                    selectedIngredient.value = ingredient
-                                    selectedIngredientIndex.intValue = index
-                                    selectedDivider.value = null // Editing main ingredient
-                                }
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .padding(end = 8.dp)
+                                    .clickable {
+                                        showIngredientModal = true
+                                        selectedIngredient.value = ingredient
+                                        selectedIngredientIndex.intValue = index
+                                        selectedDivider.value = null // Editing main ingredient
+                                    }
                             ) {
-                                Text(ingredient.name)
-                                Text(" - ")
-                                Text(ingredient.value.toString())
-                                Text(" ")
-                                Text(ingredient.measurement)
+                                Text(
+                                    text = "${ingredient.name} - ${ingredient.value} ${ingredient.measurement}",
+                                    softWrap = true
+                                )
                             }
                             Row {
                                 Icon(
@@ -921,50 +1024,85 @@ fun RecipeModifyScreen(
 }
 
 @Composable
-fun ImageUploader(
-    onImageUpload: (byteArray: ByteArray) -> Unit,
-    image: Image?
+fun MultiImageUploader(
+    existingImages: List<Image>,
+    replacedImages: Map<Int, Pair<Bitmap, ByteArray>>,
+    newImages: List<Triple<String, Bitmap, ByteArray>>,
+    selectedCoverExistingId: Int?,
+    selectedCoverNewId: String?,
+    onAddNewImages: (List<Triple<String, Bitmap, ByteArray>>) -> Unit,
+    onReplaceExistingImage: (Int, Bitmap, ByteArray) -> Unit,
+    onReplaceNewImage: (String, Bitmap, ByteArray) -> Unit,
+    onDeleteExistingImage: (Int) -> Unit,
+    onDeleteNewImage: (String) -> Unit,
+    onSetCoverExisting: (Int) -> Unit,
+    onSetCoverNew: (String) -> Unit
 ) {
     val context = LocalContext.current
-    var imageUri by remember { mutableStateOf<Uri?>(null) }
-    var bitmapState by remember { mutableStateOf<Bitmap?>(null) }
-    var tempPhotoUri by remember { mutableStateOf<Uri?>(null) }
+    var tempPhotoPath by rememberSaveable { mutableStateOf<String?>(null) }
+    var imageError by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
 
     val clipboardManager = LocalClipboardManager.current
 
-    val takePictureLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.TakePicture()
-    ) { success: Boolean ->
-        if (success && tempPhotoUri != null) {
+    val processUris: (List<Uri>) -> Unit = { uris ->
+        if (uris.isNotEmpty()) {
+            imageError = null
             scope.launch(Dispatchers.IO) {
-                val resizedBitmap = getResizedBitmap(context, tempPhotoUri!!, 800, 800)
-                resizedBitmap?.let { bmp ->
-                    val outputStream = ByteArrayOutputStream()
-                    bmp.compress(Bitmap.CompressFormat.PNG, 100, outputStream)
-                    withContext(Dispatchers.Main) {
-                        bitmapState = bmp
-                        onImageUpload(outputStream.toByteArray())
+                val added = uris.mapNotNull { uri ->
+                    val resizedBitmap = getResizedBitmap(context, uri, 1024, 1024)
+                    if (resizedBitmap != null) {
+                        val jpegBytes = compressBitmapForUpload(resizedBitmap, maxDimension = 1024, quality = 85)
+                        Triple(UUID.randomUUID().toString(), resizedBitmap, jpegBytes)
+                    } else {
+                        null
+                    }
+                }
+                withContext(Dispatchers.Main) {
+                    if (added.isNotEmpty()) {
+                        onAddNewImages(added)
+                    } else {
+                        imageError = "Failed to load selected image(s)."
                     }
                 }
             }
         }
     }
 
+    val takePictureLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.TakePicture()
+    ) { success: Boolean ->
+        val path = tempPhotoPath
+        if (success && path != null) {
+            val file = File(path)
+            if (file.exists()) {
+                val uri = FileProvider.getUriForFile(
+                    context,
+                    "${context.packageName}.fileprovider",
+                    file
+                )
+                processUris(listOf(uri))
+            } else {
+                imageError = "Captured photo file could not be found."
+            }
+        }
+    }
+
     val launchCamera = {
         try {
+            imageError = null
             val tempFile = File.createTempFile("recipe_modify_", ".jpg", context.cacheDir).apply {
                 deleteOnExit()
             }
+            tempPhotoPath = tempFile.absolutePath
             val uri = FileProvider.getUriForFile(
                 context,
                 "${context.packageName}.fileprovider",
                 tempFile
             )
-            tempPhotoUri = uri
             takePictureLauncher.launch(uri)
         } catch (e: Exception) {
-            e.printStackTrace()
+            imageError = "Could not open camera: ${e.message}"
         }
     }
 
@@ -973,63 +1111,104 @@ fun ImageUploader(
     ) { isGranted: Boolean ->
         if (isGranted) {
             launchCamera()
+        } else {
+            imageError = "Camera permission is required to take a photo."
         }
     }
 
-    val pickImageLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.GetContent(),
-        onResult = { uri: Uri? ->
-            uri?.let {
-                imageUri = it
-                scope.launch(Dispatchers.IO) {
-                    val resizedBitmap = getResizedBitmap(context, it, 800, 800)
-                    resizedBitmap?.let { bmp ->
-                        val outputStream = ByteArrayOutputStream()
-                        bmp.compress(Bitmap.CompressFormat.PNG, 100, outputStream)
-                        withContext(Dispatchers.Main) {
-                            bitmapState = bmp
-                            onImageUpload(outputStream.toByteArray())
-                        }
-                    }
-                }
+    val pickImagesLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetMultipleContents(),
+        onResult = { uris: List<Uri> ->
+            if (uris.isNotEmpty()) {
+                processUris(uris)
             }
         }
     )
 
+    val totalCount = existingImages.size + newImages.size
+
     Column(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 8.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        Box(
-            modifier = Modifier
-                .size(200.dp)
-                .clip(RoundedCornerShape(8.dp)),
-            contentAlignment = Alignment.Center
-        ) {
-            when {
-                bitmapState != null -> {
-                    Image(
-                        bitmap = bitmapState!!.asImageBitmap(),
-                        contentDescription = "Selected image",
-                        modifier = Modifier.fillMaxSize()
+        if (imageError != null) {
+            Text(
+                text = imageError!!,
+                color = Color.Red,
+                fontSize = 12.sp,
+                modifier = Modifier.padding(bottom = 8.dp)
+            )
+        }
+
+        if (totalCount == 0) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(140.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(Color.LightGray.copy(alpha = 0.25f)),
+                contentAlignment = Alignment.Center
+            ) {
+                Text("No images selected", color = Color.Gray)
+            }
+        } else {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                existingImages.forEach { img ->
+                    val isCover = selectedCoverNewId == null && selectedCoverExistingId == img.id
+                    val displayBitmap = replacedImages[img.id]?.first ?: remember(img.url) {
+                        runCatching {
+                            val decoded = Base64.decode(img.url, Base64.DEFAULT)
+                            byteArrayToBitmap(decoded)
+                        }.getOrNull()
+                    }
+                    GalleryEditCard(
+                        bitmap = displayBitmap,
+                        isCover = isCover,
+                        onSetCover = { onSetCoverExisting(img.id) },
+                        onRotate = {
+                            if (displayBitmap != null) {
+                                scope.launch(Dispatchers.IO) {
+                                    val rotated = rotateBitmap(displayBitmap, 90f)
+                                    val jpegBytes = compressBitmapForUpload(rotated, maxDimension = 1024, quality = 85)
+                                    withContext(Dispatchers.Main) {
+                                        onReplaceExistingImage(img.id, rotated, jpegBytes)
+                                    }
+                                }
+                            }
+                        },
+                        onDelete = { onDeleteExistingImage(img.id) }
                     )
                 }
-                image?.url != null -> {
-                    val decodedBytes = Base64.decode(image.url, Base64.DEFAULT)
-                    val bitmap = byteArrayToBitmap(decodedBytes)
-                    Image(
-                        bitmap = bitmap.asImageBitmap(),
-                        contentDescription = "Existing image",
-                        modifier = Modifier.fillMaxSize()
+
+                newImages.forEach { (tempId, bmp, _) ->
+                    val isCover = selectedCoverNewId == tempId
+                    GalleryEditCard(
+                        bitmap = bmp,
+                        isCover = isCover,
+                        onSetCover = { onSetCoverNew(tempId) },
+                        onRotate = {
+                            scope.launch(Dispatchers.IO) {
+                                val rotated = rotateBitmap(bmp, 90f)
+                                val jpegBytes = compressBitmapForUpload(rotated, maxDimension = 1024, quality = 85)
+                                withContext(Dispatchers.Main) {
+                                    onReplaceNewImage(tempId, rotated, jpegBytes)
+                                }
+                            }
+                        },
+                        onDelete = { onDeleteNewImage(tempId) }
                     )
-                }
-                else -> {
-                    Text("No image selected")
                 }
             }
         }
 
-        Spacer(modifier = Modifier.height(16.dp))
+        Spacer(modifier = Modifier.height(12.dp))
 
         Row(
             horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -1048,12 +1227,12 @@ fun ImageUploader(
                     }
                 }
             ) {
-                Text("Take Photo")
+                Text(if (totalCount == 0) "Take Photo" else "Add Photo")
             }
 
             Button(
                 onClick = {
-                    pickImageLauncher.launch("image/*")
+                    pickImagesLauncher.launch("image/*")
                 }
             ) {
                 Text("Gallery")
@@ -1062,22 +1241,101 @@ fun ImageUploader(
             Button(
                 onClick = {
                     val clipData = clipboardManager.getClip()
-                    clipData?.let {
-                        if (it.clipData.itemCount > 0) {
-                            val uri = it.clipData.getItemAt(0).uri
-                            uri?.let { imageUriValue -> // Renamed to avoid conflict
-                                bitmapState = getResizedBitmap(context, imageUriValue, 1024, 1024)
-                                bitmapState?.let { bmp ->
-                                    val outputStream = ByteArrayOutputStream()
-                                    bmp.compress(Bitmap.CompressFormat.PNG, 100, outputStream)
-                                    onImageUpload(outputStream.toByteArray())
-                                }
-                            }
-                        }
+                    val uri = if (clipData != null && clipData.clipData.itemCount > 0) {
+                        clipData.clipData.getItemAt(0).uri
+                    } else {
+                        null
+                    }
+                    if (uri != null) {
+                        processUris(listOf(uri))
+                    } else {
+                        imageError = "No image found in clipboard."
                     }
                 }
             ) {
                 Text("Paste")
+            }
+        }
+    }
+}
+
+@Composable
+private fun GalleryEditCard(
+    bitmap: Bitmap?,
+    isCover: Boolean,
+    onSetCover: () -> Unit,
+    onRotate: () -> Unit,
+    onDelete: () -> Unit
+) {
+    Card(
+        modifier = Modifier.width(156.dp),
+        shape = RoundedCornerShape(8.dp)
+    ) {
+        Column(modifier = Modifier.padding(6.dp)) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(120.dp)
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(Color.LightGray.copy(alpha = 0.2f)),
+                contentAlignment = Alignment.Center
+            ) {
+                if (bitmap != null) {
+                    Image(
+                        bitmap = bitmap.asImageBitmap(),
+                        contentDescription = "Recipe gallery image",
+                        modifier = Modifier.fillMaxSize(),
+                        contentScale = ContentScale.Crop
+                    )
+                }
+                if (isCover) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .padding(4.dp)
+                            .background(Color.Black.copy(alpha = 0.65f), RoundedCornerShape(4.dp))
+                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                    ) {
+                        Text("Cover", color = Color.White, fontSize = 10.sp)
+                    }
+                }
+                IconButton(
+                    onClick = onDelete,
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .size(26.dp)
+                        .padding(2.dp)
+                        .background(Color.Black.copy(alpha = 0.55f), CircleShape)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Close,
+                        contentDescription = "Delete image",
+                        tint = Color.White,
+                        modifier = Modifier.size(14.dp)
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceEvenly,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                IconButton(onClick = onSetCover, modifier = Modifier.size(32.dp)) {
+                    Icon(
+                        imageVector = if (isCover) Icons.Filled.Star else Icons.Outlined.StarOutline,
+                        contentDescription = if (isCover) "Cover photo" else "Set as cover",
+                        tint = if (isCover) Color(0xFFFFB300) else Color.Gray,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+                IconButton(onClick = onRotate, modifier = Modifier.size(32.dp)) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.RotateRight,
+                        contentDescription = "Rotate image 90 degrees",
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
             }
         }
     }

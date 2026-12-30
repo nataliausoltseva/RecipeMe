@@ -29,6 +29,9 @@ interface ApiInterface {
     @GET("/recipes")
     suspend fun getRecipes(@Query("search") search: String? = null, @Query("ingredientNames") ingredientNames: String = "", @Query("sortKey") sortKey: String, @Query("sortDirection") sortDirection: String): Response<List<Recipe>>
 
+    @GET("/recipe/{id}")
+    suspend fun getRecipe(@Path("id") id: Int): Response<Recipe>
+
     @POST("/recipe")
     suspend fun createRecipe(@Body request: RecipeRequest): Response<Recipe>
 
@@ -43,7 +46,7 @@ interface ApiInterface {
 
     // Portion endpoints
     @POST("/portion/{recipeId}")
-    suspend fun addOrUpdatePortion(@Path("recipeId") id: Int, @Body request: Portion): Response<Portion>
+    suspend fun addOrUpdatePortion(@Path("recipeId") id: Int, @Body request: Portion): Response<Recipe>
 
     // Ingredient endpoints
     @POST("/ingredients/{recipeId}")
@@ -66,6 +69,20 @@ interface ApiInterface {
     @Multipart
     @POST("/image/{recipeId}")
     suspend fun uploadImage(@Path("recipeId") id: Int, @Part image: MultipartBody.Part): Response<Recipe>
+
+    @Multipart
+    @POST("/images/{recipeId}")
+    suspend fun uploadImages(@Path("recipeId") id: Int, @Part images: List<MultipartBody.Part>): Response<Recipe>
+
+    @Multipart
+    @PUT("/image/{imageId}")
+    suspend fun replaceImage(@Path("imageId") imageId: Int, @Part image: MultipartBody.Part): Response<Recipe>
+
+    @DELETE("/image/{imageId}")
+    suspend fun deleteImage(@Path("imageId") imageId: Int): Response<Recipe>
+
+    @PUT("/image/{imageId}/cover")
+    suspend fun setCoverImage(@Path("imageId") imageId: Int): Response<Recipe>
 
     // Divider endpoints
     @POST("/divider/{recipeId}/{dividerId}/ingredients")

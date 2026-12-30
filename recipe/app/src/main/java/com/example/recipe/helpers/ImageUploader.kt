@@ -6,6 +6,7 @@ import android.graphics.BitmapFactory
 import android.graphics.Matrix
 import android.media.ExifInterface
 import android.net.Uri
+import java.io.ByteArrayOutputStream
 
 fun getResizedBitmap(context: Context, uri: Uri, maxWidth: Int, maxHeight: Int): Bitmap? {
     return try {
@@ -74,6 +75,15 @@ fun rotateBitmapIfRequired(context: Context, uri: Uri, bitmap: Bitmap): Bitmap {
     }
 }
 
+fun rotateBitmap(bitmap: Bitmap, degrees: Float): Bitmap {
+    val normalized = ((degrees % 360f) + 360f) % 360f
+    if (normalized == 0f) return bitmap
+    val matrix = Matrix().apply {
+        postRotate(normalized)
+    }
+    return Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+}
+
 fun scaleDownBitmapIfNeeded(bitmap: Bitmap, maxDimension: Int = 1024): Bitmap {
     val width = bitmap.width
     val height = bitmap.height
@@ -87,6 +97,13 @@ fun scaleDownBitmapIfNeeded(bitmap: Bitmap, maxDimension: Int = 1024): Bitmap {
     }
 
     return Bitmap.createScaledBitmap(bitmap, targetWidth.coerceAtLeast(1), targetHeight.coerceAtLeast(1), true)
+}
+
+fun compressBitmapForUpload(bitmap: Bitmap, maxDimension: Int = 1024, quality: Int = 85): ByteArray {
+    val scaled = scaleDownBitmapIfNeeded(bitmap, maxDimension)
+    val outputStream = ByteArrayOutputStream()
+    scaled.compress(Bitmap.CompressFormat.JPEG, quality.coerceIn(10, 100), outputStream)
+    return outputStream.toByteArray()
 }
 
 fun decodeByteArraySafely(bytes: ByteArray, maxDimension: Int = 1024): Bitmap? {

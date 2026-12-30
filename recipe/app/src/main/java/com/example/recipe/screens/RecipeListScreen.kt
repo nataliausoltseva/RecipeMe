@@ -36,6 +36,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBars
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -49,11 +50,14 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.List
+import androidx.compose.material.icons.automirrored.filled.RotateRight
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Camera
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Clear
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DragHandle
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.KeyboardArrowDown
@@ -61,6 +65,7 @@ import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.Checkbox
@@ -68,12 +73,15 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.PlainTooltip
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -82,13 +90,26 @@ import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.material3.TooltipBox
 import androidx.compose.material3.TooltipDefaults
 import androidx.compose.material3.rememberTooltipState
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.text.font.FontFamily
+import com.example.recipe.helpers.DEFAULT_PROMPT_TEMPLATE
+import com.example.recipe.helpers.RecipePromptConfig
+import com.example.recipe.helpers.RecipeSourcePreset
+import com.example.recipe.helpers.UnitPreference
+import com.example.recipe.helpers.getResizedBitmap
+import com.example.recipe.helpers.rotateBitmap
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -106,8 +127,10 @@ import androidx.compose.ui.unit.sp
 import androidx.core.view.HapticFeedbackConstantsCompat
 import androidx.core.view.ViewCompat
 import coil.compose.AsyncImage
+import com.example.recipe.data.ImportPhotoItem
 import com.example.recipe.data.Recipe
 import com.example.recipe.data.RecipeViewModel
+import java.util.UUID
 import sh.calvin.reorderable.ReorderableItem
 import sh.calvin.reorderable.rememberReorderableLazyStaggeredGridState
 import java.lang.IllegalArgumentException
@@ -125,19 +148,41 @@ fun RecipeListScreen(
     val recipesUIState by recipeViewModel.uiState.collectAsState()
     val isLoading by recipeViewModel.isLoadingImport.collectAsState()
     val errorMessage by recipeViewModel.errorMessage.collectAsState()
-    val parsedRecipe by recipeViewModel.parsedRecipe.collectAsState()
+    val importStatusMessage by recipeViewModel.importStatusMessage.collectAsState()
+    val importSuccessMessage by recipeViewModel.importSuccessMessage.collectAsState()
+    val extractedOcrText by recipeViewModel.extractedOcrText.collectAsState()
+    val extractedOcrBitmaps by recipeViewModel.extractedOcrBitmaps.collectAsState()
+    val promptConfig by recipeViewModel.promptConfig.collectAsState()
+
+    val context = LocalContext.current
+    val snackbarHostState = remember { SnackbarHostState() }
+
+    LaunchedEffect(Unit) {
+        recipeViewModel.loadPromptConfig(context)
+    }
 
     var search by remember { mutableStateOf("") }
-    var showFilterDialog = remember { mutableStateOf(false)}
+    var showFilterDialog = remember { mutableStateOf(false) }
 
     var showGeminiTextField = remember { mutableStateOf(false) }
 
     var isReorderingActivated = remember { mutableStateOf(false) }
 
-    Column(
-        modifier = Modifier
-            .windowInsetsPadding(WindowInsets.systemBars)
-    ) {
+    LaunchedEffect(importSuccessMessage) {
+        val message = importSuccessMessage
+        if (message != null) {
+            showGeminiTextField.value = false
+            recipeViewModel.onResetParsedRecipe()
+            recipeViewModel.consumeImportSuccessMessage()
+            snackbarHostState.showSnackbar(message)
+        }
+    }
+
+    Box(modifier = Modifier.fillMaxSize()) {
+        Column(
+            modifier = Modifier
+                .windowInsetsPadding(WindowInsets.systemBars)
+        ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -324,64 +369,150 @@ fun RecipeListScreen(
             )
         }
 
-        if (showGeminiTextField.value && parsedRecipe != null) {
-            recipeViewModel.onResetParsedRecipe()
-            showGeminiTextField.value = false
-        }
-
         if (showGeminiTextField.value || isLoading) {
-            val context = LocalContext.current
             RecipeImportDialog(
-                onTextImport = { title, text -> recipeViewModel.convertTextToRecipe(title, text, context) },
-                onImageImport = { title, bitmap -> recipeViewModel.convertImageToRecipe(title, bitmap, context) },
-                onClose = { showGeminiTextField.value = false },
+                promptConfig = promptConfig,
+                onPromptConfigChange = { updated ->
+                    recipeViewModel.updatePromptConfig(context, updated)
+                },
+                onPromptConfigReset = {
+                    recipeViewModel.resetPromptConfig(context)
+                },
+                onTextImport = { title, text, attachedBitmaps, config ->
+                    recipeViewModel.convertTextToRecipe(title, text, context, attachedBitmaps, config)
+                },
+                onImagesImport = { title, photos, config ->
+                    recipeViewModel.convertImagesToRecipe(title, photos, context, config)
+                },
+                onExtractText = { photos ->
+                    recipeViewModel.extractTextFromPhotos(photos)
+                },
+                extractedOcrText = extractedOcrText,
+                extractedOcrBitmaps = extractedOcrBitmaps,
+                onConsumeExtractedText = { recipeViewModel.consumeExtractedOcrText() },
+                onClose = {
+                    showGeminiTextField.value = false
+                    recipeViewModel.clearErrorMessage()
+                },
                 isLoading = isLoading,
+                statusMessage = importStatusMessage,
                 errorMessage = errorMessage
             )
         }
+        }
+
+        SnackbarHost(
+            hostState = snackbarHostState,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .windowInsetsPadding(WindowInsets.systemBars)
+                .padding(bottom = 84.dp, start = 16.dp, end = 16.dp)
+        )
     }
 }
 
 @Composable
 fun RecipeImportDialog(
-    onTextImport: (String, String) -> Unit,
-    onImageImport: (String, Bitmap) -> Unit,
+    promptConfig: RecipePromptConfig,
+    onPromptConfigChange: (RecipePromptConfig) -> Unit,
+    onPromptConfigReset: () -> Unit,
+    onTextImport: (String, String, List<Bitmap>, RecipePromptConfig) -> Unit,
+    onImagesImport: (String, List<ImportPhotoItem>, RecipePromptConfig) -> Unit,
+    onExtractText: (List<ImportPhotoItem>) -> Unit,
+    extractedOcrText: String?,
+    extractedOcrBitmaps: Map<String, Bitmap>,
+    onConsumeExtractedText: () -> Unit,
     onClose: () -> Unit,
     isLoading: Boolean,
+    statusMessage: String?,
     errorMessage: String?
 ) {
     val context = LocalContext.current
-    var isImageMode by remember { mutableStateOf(false) }
-    val title = remember { mutableStateOf("") }
-    val text = remember { mutableStateOf("") }
-    var selectedBitmap by remember { mutableStateOf<Bitmap?>(null) }
-    var tempPhotoUri by remember { mutableStateOf<Uri?>(null) }
+    val scope = rememberCoroutineScope()
+
+    var isImageMode by rememberSaveable { mutableStateOf(false) }
+    var title by rememberSaveable { mutableStateOf("") }
+    var text by rememberSaveable { mutableStateOf("") }
+    var selectedPhotos by remember { mutableStateOf<List<ImportPhotoItem>>(emptyList()) }
+    var tempPhotoPath by rememberSaveable { mutableStateOf<String?>(null) }
+    var isDecodingImage by remember { mutableStateOf(false) }
+    var localImageError by remember { mutableStateOf<String?>(null) }
+    var showPromptSettings by remember { mutableStateOf(false) }
+    var showTemplateEditor by remember { mutableStateOf(false) }
+
+    LaunchedEffect(extractedOcrText, extractedOcrBitmaps) {
+        if (!extractedOcrText.isNullOrBlank()) {
+            if (extractedOcrBitmaps.isNotEmpty()) {
+                selectedPhotos = selectedPhotos.map { item ->
+                    val upright = extractedOcrBitmaps[item.id]
+                    if (upright != null) item.copy(bitmap = upright) else item
+                }
+            }
+            text = extractedOcrText
+            isImageMode = false
+            onConsumeExtractedText()
+        }
+    }
+
+    val loadBitmapsFromUris: (List<Uri>) -> Unit = { uris ->
+        if (uris.isNotEmpty()) {
+            isDecodingImage = true
+            localImageError = null
+            scope.launch {
+                val loaded = withContext(Dispatchers.IO) {
+                    uris.mapNotNull { uri ->
+                        getResizedBitmap(context, uri, 2048, 2048)?.let { bmp ->
+                            ImportPhotoItem(
+                                id = UUID.randomUUID().toString(),
+                                bitmap = bmp
+                            )
+                        }
+                    }
+                }
+                isDecodingImage = false
+                if (loaded.isNotEmpty()) {
+                    selectedPhotos = selectedPhotos + loaded
+                } else {
+                    localImageError = "Could not load selected image(s). Please try another photo."
+                }
+            }
+        }
+    }
 
     val takePictureLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.TakePicture()
     ) { success: Boolean ->
-        if (success && tempPhotoUri != null) {
-            val bitmap = com.example.recipe.helpers.getResizedBitmap(context, tempPhotoUri!!, 1024, 1024)
-            if (bitmap != null) {
-                selectedBitmap = bitmap
+        val path = tempPhotoPath
+        if (success && path != null) {
+            val file = File(path)
+            if (file.exists()) {
+                val uri = FileProvider.getUriForFile(
+                    context,
+                    "${context.packageName}.fileprovider",
+                    file
+                )
+                loadBitmapsFromUris(listOf(uri))
+            } else {
+                localImageError = "Captured photo file could not be found."
             }
         }
     }
 
     val launchCamera = {
         try {
+            localImageError = null
             val tempFile = File.createTempFile("recipe_cam_", ".jpg", context.cacheDir).apply {
                 deleteOnExit()
             }
+            tempPhotoPath = tempFile.absolutePath
             val uri = FileProvider.getUriForFile(
                 context,
                 "${context.packageName}.fileprovider",
                 tempFile
             )
-            tempPhotoUri = uri
             takePictureLauncher.launch(uri)
         } catch (e: Exception) {
-            e.printStackTrace()
+            localImageError = "Could not open camera: ${e.message}"
         }
     }
 
@@ -390,20 +521,23 @@ fun RecipeImportDialog(
     ) { isGranted: Boolean ->
         if (isGranted) {
             launchCamera()
+        } else {
+            localImageError = "Camera permission is required to take a recipe photo."
         }
     }
 
-    val pickImageLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.GetContent()
-    ) { uri: Uri? ->
-        uri?.let {
-            try {
-                selectedBitmap = com.example.recipe.helpers.getResizedBitmap(context, it, 1024, 1024)
-            } catch (e: Exception) {
-                e.printStackTrace()
-            }
+    val pickImagesLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetMultipleContents()
+    ) { uris: List<Uri> ->
+        if (uris.isNotEmpty()) {
+            loadBitmapsFromUris(uris)
         }
     }
+
+    val activeBusy = isLoading || isDecodingImage
+    val displayError = errorMessage ?: localImageError
+    val attachCount = selectedPhotos.count { it.attachToRecipe }
+    val ocrCount = selectedPhotos.count { it.includeInOcr }
 
     AlertDialog(
         title = { Text("Import Recipe (On-Device AI)") },
@@ -414,14 +548,28 @@ fun RecipeImportDialog(
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                if (errorMessage != null) {
+                if (displayError != null) {
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
                             .border(1.dp, Color.Red, RoundedCornerShape(8.dp))
                             .padding(12.dp)
                     ) {
-                        Text(errorMessage, color = Color.Red, fontSize = 13.sp)
+                        Text(displayError, color = Color.Red, fontSize = 13.sp)
+                    }
+                }
+
+                if (isLoading && !statusMessage.isNullOrBlank()) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .border(1.dp, MaterialTheme.colorScheme.primary, RoundedCornerShape(8.dp))
+                            .padding(10.dp)
+                    ) {
+                        CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                        Text(statusMessage, fontSize = 13.sp)
                     }
                 }
 
@@ -431,34 +579,36 @@ fun RecipeImportDialog(
                 ) {
                     Button(
                         onClick = { isImageMode = false },
+                        enabled = !activeBusy,
                         colors = if (!isImageMode) ButtonDefaults.buttonColors() else ButtonDefaults.filledTonalButtonColors()
                     ) {
                         Text("Paste Text")
                     }
                     Button(
                         onClick = { isImageMode = true },
+                        enabled = !activeBusy,
                         colors = if (isImageMode) ButtonDefaults.buttonColors() else ButtonDefaults.filledTonalButtonColors()
                     ) {
-                        Text("Photo / Image")
+                        Text(if (selectedPhotos.isNotEmpty()) "Photos (${selectedPhotos.size})" else "Photo / Image")
                     }
                 }
 
                 TextField(
-                    value = title.value,
-                    onValueChange = { title.value = it },
+                    value = title,
+                    onValueChange = { title = it },
                     label = { Text("Recipe Title (Optional)") },
                     modifier = Modifier.fillMaxWidth(),
                     colors = TextFieldDefaults.colors(
                         focusedContainerColor = Color.Transparent,
                         unfocusedContainerColor = Color.Transparent,
                     ),
-                    enabled = !isLoading,
+                    enabled = !activeBusy,
                 )
 
                 if (!isImageMode) {
                     TextField(
-                        value = text.value,
-                        onValueChange = { text.value = it },
+                        value = text,
+                        onValueChange = { text = it },
                         label = { Text("Paste plain text recipe") },
                         modifier = Modifier
                             .fillMaxWidth()
@@ -468,8 +618,19 @@ fun RecipeImportDialog(
                             unfocusedContainerColor = Color.Transparent,
                         ),
                         maxLines = 10,
-                        enabled = !isLoading
+                        enabled = !activeBusy
                     )
+                    if (selectedPhotos.isNotEmpty()) {
+                        Text(
+                            text = if (attachCount > 0) {
+                                "$attachCount photo(s) will be attached to this recipe."
+                            } else {
+                                "No photos marked to save (toggle 'Save' on the Photos tab to attach)."
+                            },
+                            fontSize = 12.sp,
+                            color = Color.Gray
+                        )
+                    }
                 } else {
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
@@ -477,17 +638,184 @@ fun RecipeImportDialog(
                             .fillMaxWidth()
                             .padding(top = 8.dp)
                     ) {
-                        if (selectedBitmap != null) {
-                            Image(
-                                bitmap = selectedBitmap!!.asImageBitmap(),
-                                contentDescription = "Selected Recipe Photo",
+                        if (isDecodingImage) {
+                            CircularProgressIndicator(modifier = Modifier.padding(16.dp))
+                            Text("Loading image(s)...", fontSize = 12.sp, color = Color.Gray)
+                        }
+
+                        if (selectedPhotos.isNotEmpty()) {
+                            Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .height(160.dp)
-                                    .clip(RoundedCornerShape(8.dp)),
-                                contentScale = ContentScale.Crop
-                            )
-                            Spacer(modifier = Modifier.height(12.dp))
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                selectedPhotos.forEachIndexed { index, item ->
+                                    Card(
+                                        modifier = Modifier.width(164.dp),
+                                        shape = RoundedCornerShape(8.dp)
+                                    ) {
+                                        Column(modifier = Modifier.padding(6.dp)) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .height(110.dp)
+                                                    .clip(RoundedCornerShape(6.dp))
+                                            ) {
+                                                Image(
+                                                    bitmap = item.bitmap.asImageBitmap(),
+                                                    contentDescription = "Recipe photo ${index + 1}",
+                                                    modifier = Modifier.fillMaxSize(),
+                                                    contentScale = ContentScale.Crop
+                                                )
+                                                Box(
+                                                    modifier = Modifier
+                                                        .align(Alignment.TopStart)
+                                                        .padding(4.dp)
+                                                        .background(
+                                                            Color.Black.copy(alpha = 0.6f),
+                                                            RoundedCornerShape(4.dp)
+                                                        )
+                                                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                                                ) {
+                                                    Text(
+                                                        "Page ${index + 1}",
+                                                        color = Color.White,
+                                                        fontSize = 10.sp
+                                                    )
+                                                }
+                                                IconButton(
+                                                    onClick = {
+                                                        selectedPhotos = selectedPhotos.filterNot { it.id == item.id }
+                                                    },
+                                                    enabled = !activeBusy,
+                                                    modifier = Modifier
+                                                        .align(Alignment.TopEnd)
+                                                        .size(26.dp)
+                                                        .padding(2.dp)
+                                                        .background(Color.Black.copy(alpha = 0.55f), CircleShape)
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Default.Close,
+                                                        contentDescription = "Remove photo",
+                                                        tint = Color.White,
+                                                        modifier = Modifier.size(14.dp)
+                                                    )
+                                                }
+                                            }
+
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.SpaceEvenly,
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                IconButton(
+                                                    onClick = {
+                                                        if (index > 0) {
+                                                            val mutable = selectedPhotos.toMutableList()
+                                                            val moved = mutable.removeAt(index)
+                                                            mutable.add(index - 1, moved)
+                                                            selectedPhotos = mutable
+                                                        }
+                                                    },
+                                                    enabled = !activeBusy && index > 0,
+                                                    modifier = Modifier.size(30.dp)
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.AutoMirrored.Filled.KeyboardArrowLeft,
+                                                        contentDescription = "Move left",
+                                                        modifier = Modifier.size(18.dp)
+                                                    )
+                                                }
+                                                IconButton(
+                                                    onClick = {
+                                                        scope.launch {
+                                                            val rotated = withContext(Dispatchers.IO) {
+                                                                rotateBitmap(item.bitmap, 90f)
+                                                            }
+                                                            selectedPhotos = selectedPhotos.map {
+                                                                if (it.id == item.id) it.copy(bitmap = rotated) else it
+                                                            }
+                                                        }
+                                                    },
+                                                    enabled = !activeBusy,
+                                                    modifier = Modifier.size(30.dp)
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.AutoMirrored.Filled.RotateRight,
+                                                        contentDescription = "Rotate 90 degrees",
+                                                        modifier = Modifier.size(18.dp)
+                                                    )
+                                                }
+                                                IconButton(
+                                                    onClick = {
+                                                        if (index < selectedPhotos.lastIndex) {
+                                                            val mutable = selectedPhotos.toMutableList()
+                                                            val moved = mutable.removeAt(index)
+                                                            mutable.add(index + 1, moved)
+                                                            selectedPhotos = mutable
+                                                        }
+                                                    },
+                                                    enabled = !activeBusy && index < selectedPhotos.lastIndex,
+                                                    modifier = Modifier.size(30.dp)
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                                                        contentDescription = "Move right",
+                                                        modifier = Modifier.size(18.dp)
+                                                    )
+                                                }
+                                            }
+
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.SpaceBetween
+                                            ) {
+                                                FilterChip(
+                                                    selected = item.includeInOcr,
+                                                    onClick = {
+                                                        selectedPhotos = selectedPhotos.map {
+                                                            if (it.id == item.id) it.copy(includeInOcr = !it.includeInOcr) else it
+                                                        }
+                                                    },
+                                                    enabled = !activeBusy,
+                                                    label = { Text("OCR", fontSize = 10.sp) }
+                                                )
+                                                FilterChip(
+                                                    selected = item.attachToRecipe,
+                                                    onClick = {
+                                                        selectedPhotos = selectedPhotos.map {
+                                                            if (it.id == item.id) it.copy(attachToRecipe = !it.attachToRecipe) else it
+                                                        }
+                                                    },
+                                                    enabled = !activeBusy,
+                                                    label = { Text("Save", fontSize = 10.sp) }
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = 4.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "$ocrCount OCR • $attachCount saved",
+                                    fontSize = 11.sp,
+                                    color = Color.Gray
+                                )
+                                TextButton(
+                                    onClick = { onExtractText(selectedPhotos) },
+                                    enabled = !activeBusy
+                                ) {
+                                    Text("Extract to Text", fontSize = 12.sp)
+                                }
+                            }
                         }
 
                         Row(
@@ -507,19 +835,19 @@ fun RecipeImportDialog(
                                         cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
                                     }
                                 },
-                                enabled = !isLoading
+                                enabled = !activeBusy
                             ) {
                                 Icon(
                                     imageVector = Icons.Default.Camera,
                                     contentDescription = "Take Photo",
                                     modifier = Modifier.padding(end = 4.dp).size(18.dp)
                                 )
-                                Text("Take Photo")
+                                Text(if (selectedPhotos.isEmpty()) "Take Photo" else "Add Photo")
                             }
 
                             OutlinedButton(
-                                onClick = { pickImageLauncher.launch("image/*") },
-                                enabled = !isLoading
+                                onClick = { pickImagesLauncher.launch("image/*") },
+                                enabled = !activeBusy
                             ) {
                                 Icon(
                                     imageVector = Icons.Default.Image,
@@ -531,19 +859,176 @@ fun RecipeImportDialog(
                         }
                     }
                 }
+
+                // Expandable Prompt & Parsing Settings
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 6.dp)
+                        .border(1.dp, Color.LightGray, RoundedCornerShape(8.dp))
+                        .clickable(enabled = !activeBusy) { showPromptSettings = !showPromptSettings },
+                    shape = RoundedCornerShape(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Tune,
+                                contentDescription = "Prompt settings",
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = "Prompt & Parsing (${promptConfig.preset.label})",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
+                        val arrowRotation by animateFloatAsState(
+                            targetValue = if (showPromptSettings) 180f else 0f
+                        )
+                        Icon(
+                            imageVector = Icons.Default.KeyboardArrowDown,
+                            contentDescription = "Toggle prompt settings",
+                            modifier = Modifier.rotate(arrowRotation)
+                        )
+                    }
+                }
+
+                if (showPromptSettings) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 4.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text("Source style:", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            RecipeSourcePreset.entries.forEach { preset ->
+                                FilterChip(
+                                    selected = promptConfig.preset == preset,
+                                    onClick = { onPromptConfigChange(promptConfig.copy(preset = preset)) },
+                                    enabled = !activeBusy,
+                                    label = { Text(preset.label, fontSize = 12.sp) }
+                                )
+                            }
+                        }
+
+                        Text("Unit preference:", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            UnitPreference.entries.forEach { pref ->
+                                FilterChip(
+                                    selected = promptConfig.unitPreference == pref,
+                                    onClick = { onPromptConfigChange(promptConfig.copy(unitPreference = pref)) },
+                                    enabled = !activeBusy,
+                                    label = { Text(pref.label, fontSize = 12.sp) }
+                                )
+                            }
+                        }
+
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Checkbox(
+                                checked = promptConfig.extractDividers,
+                                onCheckedChange = {
+                                    onPromptConfigChange(promptConfig.copy(extractDividers = it))
+                                },
+                                enabled = !activeBusy
+                            )
+                            Text("Detect sections (dividers)", fontSize = 13.sp)
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Checkbox(
+                                checked = promptConfig.detectEquipment,
+                                onCheckedChange = {
+                                    onPromptConfigChange(promptConfig.copy(detectEquipment = it))
+                                },
+                                enabled = !activeBusy
+                            )
+                            Text("Detect equipment", fontSize = 13.sp)
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Checkbox(
+                                checked = promptConfig.ignoreNonRecipeText,
+                                onCheckedChange = {
+                                    onPromptConfigChange(promptConfig.copy(ignoreNonRecipeText = it))
+                                },
+                                enabled = !activeBusy
+                            )
+                            Text("Ignore stories, ads & ratings", fontSize = 13.sp)
+                        }
+
+                        OutlinedTextField(
+                            value = promptConfig.customInstructions,
+                            onValueChange = {
+                                onPromptConfigChange(promptConfig.copy(customInstructions = it))
+                            },
+                            label = { Text("Custom instructions") },
+                            placeholder = {
+                                Text("e.g. Two columns, ingredients on left, translate to English", fontSize = 12.sp)
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                            maxLines = 4,
+                            enabled = !activeBusy
+                        )
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            TextButton(
+                                onClick = { showTemplateEditor = true },
+                                enabled = !activeBusy
+                            ) {
+                                Text(
+                                    if (promptConfig.customPromptTemplate.isNotBlank()) {
+                                        "Edit full prompt template (custom)"
+                                    } else {
+                                        "Edit full prompt template"
+                                    },
+                                    fontSize = 12.sp
+                                )
+                            }
+                            TextButton(
+                                onClick = onPromptConfigReset,
+                                enabled = !activeBusy
+                            ) {
+                                Text("Reset", fontSize = 12.sp)
+                            }
+                        }
+                    }
+                }
             }
         },
-        onDismissRequest = { onClose() },
+        onDismissRequest = { if (!isLoading) onClose() },
         confirmButton = {
             TextButton(
                 onClick = {
-                    if (isImageMode && selectedBitmap != null) {
-                        onImageImport(title.value, selectedBitmap!!)
+                    if (isImageMode && selectedPhotos.isNotEmpty()) {
+                        onImagesImport(title, selectedPhotos, promptConfig)
                     } else {
-                        onTextImport(title.value, text.value)
+                        val toAttach = selectedPhotos.filter { it.attachToRecipe }.map { it.bitmap }
+                        onTextImport(title, text, toAttach, promptConfig)
                     }
                 },
-                enabled = !isLoading && (if (isImageMode) selectedBitmap != null else text.value.isNotBlank())
+                enabled = !activeBusy && (if (isImageMode) selectedPhotos.isNotEmpty() else text.isNotBlank())
             ) {
                 if (isLoading) {
                     CircularProgressIndicator(
@@ -561,6 +1046,77 @@ fun RecipeImportDialog(
                 enabled = !isLoading
             ) {
                 Text("Cancel")
+            }
+        }
+    )
+
+    if (showTemplateEditor) {
+        PromptTemplateEditorDialog(
+            initialTemplate = promptConfig.customPromptTemplate.ifBlank { DEFAULT_PROMPT_TEMPLATE },
+            onSave = { newTemplate ->
+                val cleaned = if (newTemplate.trim() == DEFAULT_PROMPT_TEMPLATE.trim()) "" else newTemplate
+                onPromptConfigChange(promptConfig.copy(customPromptTemplate = cleaned))
+                showTemplateEditor = false
+            },
+            onReset = {
+                onPromptConfigChange(promptConfig.copy(customPromptTemplate = ""))
+                showTemplateEditor = false
+            },
+            onDismiss = { showTemplateEditor = false }
+        )
+    }
+}
+
+@Composable
+fun PromptTemplateEditorDialog(
+    initialTemplate: String,
+    onSave: (String) -> Unit,
+    onReset: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    var templateText by remember(initialTemplate) { mutableStateOf(initialTemplate) }
+
+    AlertDialog(
+        title = { Text("Edit Prompt Template") },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = "Placeholders: {{INSTRUCTIONS}}, {{SCHEMA}}, {{RECIPE_TEXT}}. If omitted, they are appended automatically.",
+                    fontSize = 12.sp,
+                    color = Color.Gray
+                )
+                OutlinedTextField(
+                    value = templateText,
+                    onValueChange = { templateText = it },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 220.dp, max = 380.dp),
+                    textStyle = androidx.compose.ui.text.TextStyle(
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 12.sp
+                    )
+                )
+            }
+        },
+        onDismissRequest = onDismiss,
+        confirmButton = {
+            TextButton(onClick = { onSave(templateText) }) {
+                Text("Save")
+            }
+        },
+        dismissButton = {
+            Row {
+                TextButton(onClick = onReset) {
+                    Text("Reset to Default")
+                }
+                TextButton(onClick = onDismiss) {
+                    Text("Cancel")
+                }
             }
         }
     )
