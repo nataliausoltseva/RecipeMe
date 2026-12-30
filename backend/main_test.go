@@ -312,3 +312,96 @@ func TestDividerIngredientsAssociation(t *testing.T) {
 		t.Fatalf("expected 2 divider ingredients, got %+v", fetched.Dividers[0].Ingredients)
 	}
 }
+
+func TestMultiImageGalleryFlow(t *testing.T) {
+	cleanup := setupTestDB(t)
+	defer cleanup()
+
+	router := setupRouter()
+	recipe := createTestRecipe(t, router, "Multi Photo Recipe")
+
+	img1 := []byte{0xFF, 0xD8, 0xFF, 0x01}
+	img2 := []byte{0xFF, 0xD8, 0xFF, 0x02}
+	img3 := []byte{0xFF, 0xD8, 0xFF, 0x03}
+
+	var buf bytes.Buffer
+	writer := multipart.NewWriter(&buf)
+	for i, data := range [][]byte{img1, img2, img3} {
+		part, err := writer.CreateFormFile("images", fmt.Sprintf("page-%d.jpg", i+1))
+		if err != nil {
+			t.Fatalf("failed creating multipart file: %v", err)
+		}
+		if _, err := part.Write(data); err != nil {
+			t.Fatalf("failed writing bytes: %v", err)
+		}
+	}
+	writer.Close()
+
+	req := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/images/%d", recipe.ID), &buf)
+	req.Header.Set("Content-Type", writer.FormDataContentType())
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 uploading multiple images, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	var detail Recipe
+	if err := json.Unmarshal(rec.Body.Bytes(), &detail); err != nil {
+		t.Fatalf("decode failed: %v", err)
+	}
+	if len(detail.Images) != 3 {
+		t.Fatalf("expected 3 images, got %d", len(detail.Images))
+	}
+	if detail.Image == nil || detail.Image.ID != detail.Images[0].ID {
+		t.Fatalf("expected first image to be cover")
+	}
+
+	// GET /recipes returns only cover image (fast list)
+	listReq := httptest.NewRequest(http.MethodGet, "/recipes", nil)
+	listRec := httptest.NewRecorder()
+	router.ServeHTTP(listRec, listReq)
+	var recipesList []Recipe
+	if err := json.Unmarshal(listRec.Body.Bytes(), &recipesList); err != nil {
+		t.Fatalf("decode list failed: %v", err)
+	}
+	if len(recipesList) != 1 || recipesList[0].Image == nil || len(recipesList[0].Images) != 0 {
+		t.Fatalf("expected list endpoint to return only cover image, got %+v", recipesList)
+	}
+
+	// Promote image #2 to cover
+	secondID := detail.Images[1].ID
+	coverReq := httptest.NewRequest(http.MethodPut, fmt.Sprintf("/image/%d/cover", secondID), nil)
+	coverRec := httptest.NewRecorder()
+	router.ServeHTTP(coverRec, coverReq)
+	if coverRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 setting cover image, got %d: %s", coverRec.Code, coverRec.Body.String())
+	}
+	var afterCover Recipe
+	_ = json.Unmarshal(coverRec.Body.Bytes(), &afterCover)
+	if afterCover.Image == nil || afterCover.Image.ID != secondID || afterCover.Images[0].ID != secondID {
+		t.Fatalf("expected image %d as new cover", secondID)
+	}
+
+	// Replace image #2 bytes in-place (rotate)
+	rotatedBytes := []byte{0xFF, 0xD8, 0xFF, 0x99}
+	repReq := uploadImageRequest(t, fmt.Sprintf("/image/%d", secondID), "rotated.jpg", rotatedBytes)
+	repReq.Method = http.MethodPut
+	repRec := httptest.NewRecorder()
+	router.ServeHTTP(repRec, repReq)
+	if repRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 replacing image by id, got %d: %s", repRec.Code, repRec.Body.String())
+	}
+
+	// Delete cover image -> next image becomes cover
+	delReq := httptest.NewRequest(http.MethodDelete, fmt.Sprintf("/image/%d", secondID), nil)
+	delRec := httptest.NewRecorder()
+	router.ServeHTTP(delRec, delReq)
+	if delRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 deleting image, got %d: %s", delRec.Code, delRec.Body.String())
+	}
+	var afterDel Recipe
+	_ = json.Unmarshal(delRec.Body.Bytes(), &afterDel)
+	if len(afterDel.Images) != 2 || afterDel.Image == nil || afterDel.Image.ID != afterDel.Images[0].ID {
+		t.Fatalf("expected 2 remaining images with updated cover, got %+v", afterDel)
+	}
+}

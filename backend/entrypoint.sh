@@ -47,6 +47,7 @@ if [ ! -f /root/database/database.db ]; then
         url string,
         filename TEXT,
         recipe_id INTEGER,
+        sortOrder INTEGER DEFAULT 0,
         FOREIGN KEY (recipe_id) REFERENCES recipes(id) ON DELETE CASCADE ON UPDATE NO ACTION
     );
 

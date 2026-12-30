@@ -45,10 +45,11 @@ type Method struct {
 }
 
 type Image struct {
-	ID       int    `json:"id"`
-	Url      string `json:"url"`
-	Filename string `json:"filename"`
-	RecipeID int    `json:"recipe_id"`
+	ID        int    `json:"id"`
+	Url       string `json:"url"`
+	Filename  string `json:"filename"`
+	RecipeID  int    `json:"recipe_id"`
+	SortOrder int    `json:"sortOrder"`
 }
 
 type Equipment struct {
@@ -63,6 +64,7 @@ type Recipe struct {
 	Name         string       `json:"name"`
 	Portion      *Portion     `json:"portion"`
 	Image        *Image       `json:"image"`
+	Images       []Image      `json:"images,omitempty"`
 	Url          string       `json:"url"`
 	Ingredients  []Ingredient `json:"ingredients"`
 	Methods      []Method     `json:"methods"`
@@ -142,7 +144,7 @@ func getRecipes(w http.ResponseWriter, r *http.Request) {
 		recipe.Ingredients = getRecipeIngredients(recipe.ID, searchString)
 		recipe.Methods = getRecipeMethods(recipe.ID)
 		recipe.Portion = getRecipePortion(recipe.ID)
-		recipe.Image = getRecipeImage(recipe.ID)
+		recipe.Image = getRecipeCoverImage(recipe.ID)
 		recipe.Dividers = getRecipeDividers(recipe.ID)
 		recipe.Equipments = getRecipeEquipments(recipe.ID)
 
@@ -237,7 +239,11 @@ func getRecipeById(id int) Recipe {
 	recipe.Ingredients = getRecipeIngredients(id, "")
 	recipe.Methods = getRecipeMethods(id)
 	recipe.Portion = getRecipePortion(id)
-	recipe.Image = getRecipeImage(id)
+	recipe.Images = getRecipeImages(id)
+	if len(recipe.Images) > 0 {
+		cover := recipe.Images[0]
+		recipe.Image = &cover
+	}
 	recipe.Dividers = getRecipeDividers(id)
 	recipe.Equipments = getRecipeEquipments(id)
 
@@ -324,7 +330,11 @@ func updateRecipe(w http.ResponseWriter, r *http.Request) {
 	recipe.Ingredients = getRecipeIngredients(id, "")
 	recipe.Methods = getRecipeMethods(id)
 	recipe.Portion = getRecipePortion(id)
-	recipe.Image = getRecipeImage(id)
+	recipe.Images = getRecipeImages(id)
+	if len(recipe.Images) > 0 {
+		cover := recipe.Images[0]
+		recipe.Image = &cover
+	}
 	recipe.Dividers = getRecipeDividers(id)
 	recipe.Equipments = getRecipeEquipments(id)
 
@@ -424,7 +434,7 @@ func getAllRecipes() []Recipe {
 		recipe.Ingredients = getRecipeIngredients(recipe.ID, "")
 		recipe.Methods = getRecipeMethods(recipe.ID)
 		recipe.Portion = getRecipePortion(recipe.ID)
-		recipe.Image = getRecipeImage(recipe.ID)
+		recipe.Image = getRecipeCoverImage(recipe.ID)
 		recipe.Dividers = getRecipeDividers(recipe.ID)
 		recipe.Equipments = getRecipeEquipments(recipe.ID)
 
@@ -1042,6 +1052,16 @@ func deleteMethod(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func detectImageExt(filename string) string {
+	if filename != "" {
+		lowerExt := strings.ToLower(strings.TrimPrefix(filepath.Ext(filename), "."))
+		if lowerExt == "jpg" || lowerExt == "jpeg" {
+			return "jpg"
+		}
+	}
+	return "png"
+}
+
 func updateImage(w http.ResponseWriter, r *http.Request) {
 	file, header, err := r.FormFile("image")
 	if err != nil {
@@ -1072,15 +1092,13 @@ func updateImage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ext := "png"
-	if header != nil && header.Filename != "" {
-		lowerExt := strings.ToLower(strings.TrimPrefix(filepath.Ext(header.Filename), "."))
-		if lowerExt == "jpg" || lowerExt == "jpeg" {
-			ext = "jpg"
-		}
+	filename := ""
+	if header != nil {
+		filename = header.Filename
 	}
+	ext := detectImageExt(filename)
 
-	err = saveImage(imgBytes, recipeId, recipe.Image != nil, ext)
+	err = saveImage(imgBytes, recipeId, recipe.Image, ext)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -1091,21 +1109,217 @@ func updateImage(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(getRecipeById(recipeId))
 }
 
-func saveImage(data []byte, recipeId int, isReplace bool, ext string) error {
+func saveImage(data []byte, recipeId int, existingCover *Image, ext string) error {
 	url := base64.StdEncoding.EncodeToString(data)
 	filename := generateRandomFilename(ext)
 
-	if isReplace {
-		_, err := db.Exec("UPDATE images SET url = ?, filename = ? WHERE recipe_id = ?",
-			url, filename, recipeId,
-		)
-		return err
-	} else {
-		_, err := db.Exec("INSERT INTO images(filename, url, recipe_id) VALUES(?,?,?)",
-			filename, url, recipeId,
+	if existingCover != nil {
+		_, err := db.Exec("UPDATE images SET url = ?, filename = ? WHERE id = ?",
+			url, filename, existingCover.ID,
 		)
 		return err
 	}
+	_, err := db.Exec("INSERT INTO images(filename, url, recipe_id, sortOrder) VALUES(?,?,?,0)",
+		filename, url, recipeId,
+	)
+	return err
+}
+
+func addRecipeImages(w http.ResponseWriter, r *http.Request) {
+	params := mux.Vars(r)
+	idStr := params["recipe_id"]
+	recipeId, err := strconv.Atoi(idStr)
+	if err != nil {
+		http.Error(w, "Invalid ID parameter", http.StatusBadRequest)
+		return
+	}
+
+	recipe := getRecipeById(recipeId)
+	if recipe.ID == 0 {
+		http.Error(w, "Recipe not found", http.StatusNotFound)
+		return
+	}
+
+	if err := r.ParseMultipartForm(64 << 20); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	fileHeaders := r.MultipartForm.File["images"]
+	if len(fileHeaders) == 0 {
+		fileHeaders = r.MultipartForm.File["image"]
+	}
+	if len(fileHeaders) == 0 {
+		http.Error(w, "No image files provided", http.StatusBadRequest)
+		return
+	}
+
+	var maxSort int
+	_ = db.QueryRow("SELECT COALESCE(MAX(sortOrder), -1) FROM images WHERE recipe_id = ?", recipeId).Scan(&maxSort)
+
+	tx, err := db.Begin()
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	for i, fh := range fileHeaders {
+		file, err := fh.Open()
+		if err != nil {
+			tx.Rollback()
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		imgBytes, readErr := io.ReadAll(file)
+		file.Close()
+		if readErr != nil {
+			tx.Rollback()
+			http.Error(w, readErr.Error(), http.StatusInternalServerError)
+			return
+		}
+
+		ext := detectImageExt(fh.Filename)
+		filename := generateRandomFilename(ext)
+		url := base64.StdEncoding.EncodeToString(imgBytes)
+
+		if _, err := tx.Exec(
+			"INSERT INTO images(filename, url, recipe_id, sortOrder) VALUES(?,?,?,?)",
+			filename, url, recipeId, maxSort+1+i,
+		); err != nil {
+			tx.Rollback()
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		tx.Rollback()
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	updateRecipeLastEdited(recipeId)
+	json.NewEncoder(w).Encode(getRecipeById(recipeId))
+}
+
+func replaceImageById(w http.ResponseWriter, r *http.Request) {
+	params := mux.Vars(r)
+	idStr := params["id"]
+	imageId, err := strconv.Atoi(idStr)
+	if err != nil {
+		http.Error(w, "Invalid image ID parameter", http.StatusBadRequest)
+		return
+	}
+
+	var recipeId int
+	if err := db.QueryRow("SELECT recipe_id FROM images WHERE id = ?", imageId).Scan(&recipeId); err != nil {
+		http.Error(w, "Image not found", http.StatusNotFound)
+		return
+	}
+
+	file, header, err := r.FormFile("image")
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	defer file.Close()
+
+	imgBytes, err := io.ReadAll(file)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	filename := ""
+	if header != nil {
+		filename = header.Filename
+	}
+	newFilename := generateRandomFilename(detectImageExt(filename))
+	url := base64.StdEncoding.EncodeToString(imgBytes)
+
+	if _, err := db.Exec("UPDATE images SET url = ?, filename = ? WHERE id = ?", url, newFilename, imageId); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	updateRecipeLastEdited(recipeId)
+	json.NewEncoder(w).Encode(getRecipeById(recipeId))
+}
+
+func deleteImage(w http.ResponseWriter, r *http.Request) {
+	params := mux.Vars(r)
+	idStr := params["id"]
+	imageId, err := strconv.Atoi(idStr)
+	if err != nil {
+		http.Error(w, "Invalid image ID parameter", http.StatusBadRequest)
+		return
+	}
+
+	var recipeId int
+	if err := db.QueryRow("SELECT recipe_id FROM images WHERE id = ?", imageId).Scan(&recipeId); err != nil {
+		http.Error(w, "Image not found", http.StatusNotFound)
+		return
+	}
+
+	if _, err := db.Exec("DELETE FROM images WHERE id = ?", imageId); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	updateRecipeLastEdited(recipeId)
+	json.NewEncoder(w).Encode(getRecipeById(recipeId))
+}
+
+func setCoverImage(w http.ResponseWriter, r *http.Request) {
+	params := mux.Vars(r)
+	idStr := params["id"]
+	imageId, err := strconv.Atoi(idStr)
+	if err != nil {
+		http.Error(w, "Invalid image ID parameter", http.StatusBadRequest)
+		return
+	}
+
+	var recipeId int
+	if err := db.QueryRow("SELECT recipe_id FROM images WHERE id = ?", imageId).Scan(&recipeId); err != nil {
+		http.Error(w, "Image not found", http.StatusNotFound)
+		return
+	}
+
+	existing := getRecipeImages(recipeId)
+
+	tx, err := db.Begin()
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	if _, err := tx.Exec("UPDATE images SET sortOrder = 0 WHERE id = ?", imageId); err != nil {
+		tx.Rollback()
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	nextOrder := 1
+	for _, img := range existing {
+		if img.ID == imageId {
+			continue
+		}
+		if _, err := tx.Exec("UPDATE images SET sortOrder = ? WHERE id = ?", nextOrder, img.ID); err != nil {
+			tx.Rollback()
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		nextOrder++
+	}
+
+	if err := tx.Commit(); err != nil {
+		tx.Rollback()
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	updateRecipeLastEdited(recipeId)
+	json.NewEncoder(w).Encode(getRecipeById(recipeId))
 }
 
 func generateRandomFilename(ext string) string {
@@ -1117,10 +1331,12 @@ func generateRandomFilename(ext string) string {
 	return fmt.Sprintf("%s.%s", hex.EncodeToString(b), ext)
 }
 
-func getRecipeImage(recipeId int) *Image {
+func getRecipeCoverImage(recipeId int) *Image {
 	row := db.QueryRow(`
-		SELECT * FROM images
+		SELECT id, url, filename, recipe_id, COALESCE(sortOrder, 0) FROM images
 		WHERE recipe_id = ?
+		ORDER BY COALESCE(sortOrder, 0) ASC, id ASC
+		LIMIT 1
 	`, recipeId)
 
 	var image Image
@@ -1129,6 +1345,7 @@ func getRecipeImage(recipeId int) *Image {
 		&image.Url,
 		&image.Filename,
 		&image.RecipeID,
+		&image.SortOrder,
 	)
 
 	if image.ID == 0 {
@@ -1138,9 +1355,37 @@ func getRecipeImage(recipeId int) *Image {
 	return &image
 }
 
+func getRecipeImages(recipeId int) []Image {
+	rows, err := db.Query(`
+		SELECT id, url, filename, recipe_id, COALESCE(sortOrder, 0) FROM images
+		WHERE recipe_id = ?
+		ORDER BY COALESCE(sortOrder, 0) ASC, id ASC
+	`, recipeId)
+	if err != nil {
+		return []Image{}
+	}
+	defer rows.Close()
+
+	images := []Image{}
+	for rows.Next() {
+		var image Image
+		if err := rows.Scan(
+			&image.ID,
+			&image.Url,
+			&image.Filename,
+			&image.RecipeID,
+			&image.SortOrder,
+		); err == nil {
+			images = append(images, image)
+		}
+	}
+	return images
+}
+
 func getImages(w http.ResponseWriter, r *http.Request) {
 	rows, err := db.Query(`
-		SELECT * FROM images
+		SELECT id, url, filename, recipe_id, COALESCE(sortOrder, 0) FROM images
+		ORDER BY recipe_id ASC, COALESCE(sortOrder, 0) ASC, id ASC
 	`)
 
 	if err != nil {
@@ -1156,6 +1401,7 @@ func getImages(w http.ResponseWriter, r *http.Request) {
 			&image.Url,
 			&image.Filename,
 			&image.RecipeID,
+			&image.SortOrder,
 		)
 
 		images = append(images, image)
@@ -1544,7 +1790,35 @@ func ensureTables() error {
 			FOREIGN KEY (recipe_id) REFERENCES recipes(id) ON DELETE CASCADE ON UPDATE NO ACTION
 		)
 	`)
-	return err
+	if err != nil {
+		return err
+	}
+
+	// Safely add sortOrder column to images table if upgrading an existing database
+	rows, err := db.Query("PRAGMA table_info(images)")
+	if err == nil {
+		hasSortOrder := false
+		for rows.Next() {
+			var cid int
+			var name, colType string
+			var notNull, pk int
+			var dflt sql.NullString
+			if scanErr := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); scanErr == nil {
+				if name == "sortOrder" {
+					hasSortOrder = true
+					break
+				}
+			}
+		}
+		rows.Close()
+		if !hasSortOrder {
+			if _, alterErr := db.Exec("ALTER TABLE images ADD COLUMN sortOrder INTEGER DEFAULT 0"); alterErr != nil {
+				return alterErr
+			}
+		}
+	}
+
+	return nil
 }
 
 func setupRouter() *mux.Router {
@@ -1575,6 +1849,10 @@ func setupRouter() *mux.Router {
 
 	// Image routes
 	router.HandleFunc("/image/{recipe_id}", updateImage).Methods("POST")
+	router.HandleFunc("/images/{recipe_id}", addRecipeImages).Methods("POST")
+	router.HandleFunc("/image/{id}", replaceImageById).Methods("PUT")
+	router.HandleFunc("/image/{id}", deleteImage).Methods("DELETE")
+	router.HandleFunc("/image/{id}/cover", setCoverImage).Methods("PUT")
 	router.HandleFunc("/images", getImages).Methods("GET")
 
 	// Divider routes
