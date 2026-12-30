@@ -10,6 +10,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -50,6 +51,13 @@ type Image struct {
 	RecipeID int    `json:"recipe_id"`
 }
 
+type Equipment struct {
+	ID        int    `json:"id"`
+	Name      string `json:"name"`
+	SortOrder int    `json:"sortOrder"`
+	RecipeID  int    `json:"recipe_id"`
+}
+
 type Recipe struct {
 	ID           int          `json:"id"`
 	Name         string       `json:"name"`
@@ -63,6 +71,7 @@ type Recipe struct {
 	Type         string       `json:"type"`
 	SortOrder    int          `json:"sortOrder"`
 	Dividers     []Divider    `json:"dividers"`
+	Equipments   []Equipment  `json:"equipments"`
 }
 
 type Divider struct {
@@ -135,6 +144,7 @@ func getRecipes(w http.ResponseWriter, r *http.Request) {
 		recipe.Portion = getRecipePortion(recipe.ID)
 		recipe.Image = getRecipeImage(recipe.ID)
 		recipe.Dividers = getRecipeDividers(recipe.ID)
+		recipe.Equipments = getRecipeEquipments(recipe.ID)
 
 		recipes = append(recipes, recipe)
 	}
@@ -229,6 +239,7 @@ func getRecipeById(id int) Recipe {
 	recipe.Portion = getRecipePortion(id)
 	recipe.Image = getRecipeImage(id)
 	recipe.Dividers = getRecipeDividers(id)
+	recipe.Equipments = getRecipeEquipments(id)
 
 	return recipe
 }
@@ -315,6 +326,7 @@ func updateRecipe(w http.ResponseWriter, r *http.Request) {
 	recipe.Portion = getRecipePortion(id)
 	recipe.Image = getRecipeImage(id)
 	recipe.Dividers = getRecipeDividers(id)
+	recipe.Equipments = getRecipeEquipments(id)
 
 	json.NewEncoder(w).Encode(recipe)
 }
@@ -414,6 +426,7 @@ func getAllRecipes() []Recipe {
 		recipe.Portion = getRecipePortion(recipe.ID)
 		recipe.Image = getRecipeImage(recipe.ID)
 		recipe.Dividers = getRecipeDividers(recipe.ID)
+		recipe.Equipments = getRecipeEquipments(recipe.ID)
 
 		recipes = append(recipes, recipe)
 	}
@@ -454,7 +467,7 @@ func addPortion(w http.ResponseWriter, r *http.Request) {
 	recipe := getRecipeById(recipeId)
 
 	if recipe.ID == 0 {
-		json.NewEncoder(w).Encode(nil)
+		http.Error(w, "Recipe not found", http.StatusNotFound)
 		return
 	}
 
@@ -622,7 +635,7 @@ func addIngredients(w http.ResponseWriter, r *http.Request) {
 
 	recipe := getRecipeById(recipeId)
 	if recipe.ID == 0 {
-		json.NewEncoder(w).Encode(nil)
+		http.Error(w, "Recipe not found", http.StatusNotFound)
 		return
 	}
 
@@ -837,7 +850,7 @@ func addMethods(w http.ResponseWriter, r *http.Request) {
 
 	recipe := getRecipeById(recipeId)
 	if recipe.ID == 0 {
-		json.NewEncoder(w).Encode(nil)
+		http.Error(w, "Recipe not found", http.StatusNotFound)
 		return
 	}
 
@@ -1030,7 +1043,7 @@ func deleteMethod(w http.ResponseWriter, r *http.Request) {
 }
 
 func updateImage(w http.ResponseWriter, r *http.Request) {
-	file, _, err := r.FormFile("image")
+	file, header, err := r.FormFile("image")
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
@@ -1049,7 +1062,7 @@ func updateImage(w http.ResponseWriter, r *http.Request) {
 	recipe := getRecipeById(recipeId)
 
 	if recipe.ID == 0 {
-		json.NewEncoder(w).Encode(nil)
+		http.Error(w, "Recipe not found", http.StatusNotFound)
 		return
 	}
 
@@ -1059,7 +1072,15 @@ func updateImage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	err = saveImage(imgBytes, recipeId, recipe.Image != nil)
+	ext := "png"
+	if header != nil && header.Filename != "" {
+		lowerExt := strings.ToLower(strings.TrimPrefix(filepath.Ext(header.Filename), "."))
+		if lowerExt == "jpg" || lowerExt == "jpeg" {
+			ext = "jpg"
+		}
+	}
+
+	err = saveImage(imgBytes, recipeId, recipe.Image != nil, ext)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -1070,17 +1091,18 @@ func updateImage(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(getRecipeById(recipeId))
 }
 
-func saveImage(data []byte, recipeId int, isReplace bool) error {
+func saveImage(data []byte, recipeId int, isReplace bool, ext string) error {
 	url := base64.StdEncoding.EncodeToString(data)
+	filename := generateRandomFilename(ext)
 
 	if isReplace {
-		_, err := db.Exec("UPDATE images SET url = ? WHERE recipe_id = ?",
-			url, recipeId,
+		_, err := db.Exec("UPDATE images SET url = ?, filename = ? WHERE recipe_id = ?",
+			url, filename, recipeId,
 		)
 		return err
 	} else {
 		_, err := db.Exec("INSERT INTO images(filename, url, recipe_id) VALUES(?,?,?)",
-			generateRandomFilename("png"), url, recipeId,
+			filename, url, recipeId,
 		)
 		return err
 	}
@@ -1318,7 +1340,7 @@ func addDividerToRecipe(w http.ResponseWriter, r *http.Request) {
 	recipe := getRecipeById(recipeId)
 
 	if recipe.ID == 0 {
-		json.NewEncoder(w).Encode(nil)
+		http.Error(w, "Recipe not found", http.StatusNotFound)
 		return
 	}
 
@@ -1432,14 +1454,100 @@ func deleteDividers(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func main() {
-	var err error
-	db, err = sql.Open("sqlite3", "./database/database.db")
+func getRecipeEquipments(recipeId int) []Equipment {
+	rows, err := db.Query(`
+		SELECT id, name, sortOrder, recipe_id FROM equipments
+		WHERE recipe_id = ?
+		ORDER BY sortOrder ASC
+	`, recipeId)
 	if err != nil {
-		log.Fatal(err)
+		return []Equipment{}
 	}
-	defer db.Close()
+	defer rows.Close()
 
+	equipments := []Equipment{}
+	for rows.Next() {
+		var eq Equipment
+		if err := rows.Scan(&eq.ID, &eq.Name, &eq.SortOrder, &eq.RecipeID); err == nil {
+			equipments = append(equipments, eq)
+		}
+	}
+	return equipments
+}
+
+func addEquipments(w http.ResponseWriter, r *http.Request) {
+	params := mux.Vars(r)
+	idStr := params["recipe_id"]
+
+	recipeId, err := strconv.Atoi(idStr)
+	if err != nil {
+		http.Error(w, "Invalid ID parameter", http.StatusBadRequest)
+		return
+	}
+
+	recipe := getRecipeById(recipeId)
+	if recipe.ID == 0 {
+		http.Error(w, "Recipe not found", http.StatusNotFound)
+		return
+	}
+
+	var passedEquipments []Equipment
+	if err := json.NewDecoder(r.Body).Decode(&passedEquipments); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	tx, err := db.Begin()
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	if _, err := tx.Exec("DELETE FROM equipments WHERE recipe_id = ?", recipeId); err != nil {
+		tx.Rollback()
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	for idx, eq := range passedEquipments {
+		trimmedName := strings.TrimSpace(eq.Name)
+		if trimmedName == "" {
+			continue
+		}
+		if _, err := tx.Exec(
+			"INSERT INTO equipments(name, sortOrder, recipe_id) VALUES(?,?,?)",
+			trimmedName, idx+1, recipeId,
+		); err != nil {
+			tx.Rollback()
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		tx.Rollback()
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	updateRecipeLastEdited(recipeId)
+	json.NewEncoder(w).Encode(getRecipeById(recipeId))
+}
+
+func ensureTables() error {
+	_, err := db.Exec(`
+		CREATE TABLE IF NOT EXISTS equipments (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			name TEXT,
+			sortOrder INTEGER,
+			recipe_id INTEGER,
+			FOREIGN KEY (recipe_id) REFERENCES recipes(id) ON DELETE CASCADE ON UPDATE NO ACTION
+		)
+	`)
+	return err
+}
+
+func setupRouter() *mux.Router {
 	router := mux.NewRouter().StrictSlash(true)
 	// Recipe routes
 	router.HandleFunc("/recipes", getRecipes).Methods("GET")
@@ -1475,6 +1583,26 @@ func main() {
 	router.HandleFunc("/divider/{recipe_id}/{divider_id}/ingredients", addIngredientsToDivider).Methods("POST")
 	router.HandleFunc("/divider/methods", addMethodsToDivider).Methods("POST")
 	router.HandleFunc("/dividers/{recipe_id}", deleteDividers).Methods("DELETE")
+
+	// Equipment routes
+	router.HandleFunc("/equipment/{recipe_id}", addEquipments).Methods("POST")
+
+	return router
+}
+
+func main() {
+	var err error
+	db, err = sql.Open("sqlite3", "./database/database.db")
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer db.Close()
+
+	if err := ensureTables(); err != nil {
+		log.Fatal(err)
+	}
+
+	router := setupRouter()
 
 	fmt.Println("Starting server on :1009...")
 	http.ListenAndServe(":1009", router)

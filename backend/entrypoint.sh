@@ -81,6 +81,14 @@ if [ ! -f /root/database/database.db ]; then
         FOREIGN KEY (divider_id) REFERENCES dividers(id) ON DELETE CASCADE ON UPDATE NO ACTION,
         FOREIGN KEY (method_id) REFERENCES methods(id) ON DELETE CASCADE ON UPDATE NO ACTION
     );
+
+    CREATE TABLE equipments (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT,
+        sortOrder INTEGER,
+        recipe_id INTEGER,
+        FOREIGN KEY (recipe_id) REFERENCES recipes(id) ON DELETE CASCADE ON UPDATE NO ACTION
+    );
 EOF
 fi
 
